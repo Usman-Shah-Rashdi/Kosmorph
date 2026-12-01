@@ -2,9 +2,9 @@
 
 > **Document Owner:** Kosmorph Core Team
 > **Created:** 2026-11-23
-> **Updated:** 2026-11-29
+> **Updated:** 2026-12-02
 > **Target Release:** Kosmorph v1.0 Stable
-> **Current State:** v0.3.0 (Phase 0 complete on branch `phase-0/foundation-repair`), unified Kosmorph brand with integrated organizer engine, 20 registered actions, Tkinter GUI + CLI, 1 test file (9/9 tests passing)
+> **Current State:** v0.3.0 (Phase 0 complete and merged into `main` via PR #7; local tests, Ruff, and mypy pass; CI run #4 succeeded), unified Kosmorph brand with integrated organizer engine, 20 registered actions, Tkinter GUI + CLI, 1 test file (9/9 tests passing)
 
 ---
 
@@ -143,13 +143,13 @@ flowchart LR
 ```
 
 > [!IMPORTANT]
-> Phase 0 is complete on branch `phase-0/foundation-repair` (`v0.3.0`). Phase 1 — Architectural Hardening is the next active milestone.
+> Phase 0 (`v0.3.0`) is complete and merged into `main` via PR #7. Its local tests, lint, and type checks pass, and CI run #4 succeeded. Phase 1 — Architectural Hardening is the next active milestone.
 
 ---
 
 ## Phase 0 — Foundation Repair (Weeks 1–3)
 
-**Status:** ✅ Completed (`v0.3.0`)
+**Status:** ✅ Completed and verified (`v0.3.0`, merged into `main`)
 **Goal:** Green CI, consistent identity, zero broken infrastructure. No features — only fixes.
 
 ### 0.1 Complete the Rebrand & Native FOLDR Integration
@@ -265,7 +265,7 @@ def ensure_dir(path: Path) -> Path:
 
 3. Renamed `tests/test_kosmos_core.py` → `tests/test_core.py`, removed the unused `UndoJournal` local variable, updated tests for `.kosmorphignore` and `[kosmorph]` TOML config, and added tests for `paths.py` and `ConfigManager`.
 
-**Validation:** `pytest -v --tb=short` passes locally (`9 passed in 0.11s`) in the sandbox environment.
+**Validation:** Local `pytest -v --tb=short` passes (`9 passed in 0.09s` on Python 3.14.10). The GitHub Actions CI run for the Phase 0 merge to `main` also succeeded (run #4, commit `20b8657`).
 
 ### 0.4 Set Up CI Pipeline
 
@@ -297,6 +297,8 @@ jobs:
       - run: python -m mypy kosmorph/core/ --ignore-missing-imports
 ```
 
+**Validation:** GitHub Actions CI run #4 for the Phase 0 merge to `main` completed successfully on 2026-11-28.
+
 ### 0.5 Fix Broken Release Pipeline
 
 Applied **Option A** in `.github/workflows/release.yml`: replaced the nonexistent `build-windows.ps1` and `build-packages.sh` jobs with standard `python -m build` (sdist + wheel) attached to GitHub Releases, and left a `TODO: Phase 4` note for restoring platform-specific native installers later.
@@ -324,8 +326,8 @@ Applied **Option A** in `.github/workflows/release.yml`: replaced the nonexisten
 
 - [x] All runtime, packaging, UI, CLI, test, and doc references unified on "Kosmorph" / "kosmorph" with FOLDR modules natively integrated (MIT attribution preserved in `LICENSE` & `README.md` Acknowledgments)
 - [x] `kosmorph/core/paths.py` exists and all modules use it
-- [x] `pytest` passes locally (`9 passed`); multi-OS CI matrix added in `.github/workflows/ci.yml` *(CI execution pending push)*
-- [x] `ruff` and `mypy` configured in `pyproject.toml`, `.pre-commit-config.yaml`, and `.github/workflows/ci.yml` *(CI execution pending push; not installed locally)*
+- [x] `pytest` passes locally (`9 passed`); the multi-OS CI matrix in `.github/workflows/ci.yml` has a successful run on the Phase 0 merge to `main`
+- [x] `ruff` and `mypy` configured in `pyproject.toml`, `.pre-commit-config.yaml`, and `.github/workflows/ci.yml`; both checks pass locally
 - [x] Repository clean of tracked `__pycache__/` directories and redundant `requirements.txt` removed
 - [x] `.pre-commit-config.yaml` and `CHANGELOG.md` committed
 - [x] Release workflow simplified to Python sdist/wheel build
