@@ -337,201 +337,130 @@ Applied **Option A** in `.github/workflows/release.yml`: replaced the nonexisten
 
 ## Phase 1 — Architectural Hardening (Weeks 4–7)
 
-**Goal:** Make the internals production-grade. Thread safety, proper logging, resilient plugins, testable everything.
+**Status:** 🟡 Planned; Phase 0 is verified and merged into `main`.
+**Goal:** Make existing operations safe under concurrent GUI/CLI work, observable when failures occur, resilient to broken plugins, and testable without touching user data.
+**Planned duration:** Four weeks after Phase 0, delivered as two two-week sprints. The phase adds reliability and test coverage; it does not add new user-facing actions.
 
-### 1.1 Thread Safety & Memory Management in TaskRunner
+### Scope and ordering
 
-**File:** `kosmorph/core/runner.py`
+Phase 1 is limited to hardening existing behavior. Dynamic CLI generation and new PDF/image/data features belong to Phase 2; GUI redesign, shell integration, and localization belong to Phase 3. Implement in this order so each sprint leaves the code in a testable state:
 
-| Problem | Fix |
-|---------|-----|
-| `_counter += 1` without lock | Add `threading.Lock` around counter increment and history append |
-| `_history` grows forever | Cap to last 100 entries; add `clear_history()` method |
-| `max_workers=2` hardcoded | Accept from `ConfigManager`, default to `min(4, os.cpu_count() or 2)` |
-| No `__enter__`/`__exit__` | Add context manager protocol so `TaskRunner` shuts down cleanly |
+1. Runner lifecycle and concurrency, logging infrastructure, plugin isolation, and safe duplicate deletion.
+2. Undo-journal injection, image metadata/memory fix, focused regression tests, then the coverage gate and `v0.4.0` release checks.
 
-```python
-class TaskRunner:
-    def __init__(self, max_workers: int | None = None):
-        workers = max_workers or min(4, os.cpu_count() or 2)
-        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kosmorph")
-        self._history: deque[JobHandle] = deque(maxlen=100)
-        self._lock = threading.Lock()
-        self._counter = 0
+### 1.1 Thread safety and lifecycle for `TaskRunner` — `CORE-04`
 
-    def __enter__(self): return self
-    def __exit__(self, *_): self.shutdown()
-```
+**Files:** `kosmorph/core/runner.py`, `kosmorph/core/config.py`, `kosmorph/ui/app.py`, `tests/test_runner.py`
 
-### 1.2 Structured Logging Framework
+- Protect job ID allocation and history updates with a lock; concurrent submissions must never reuse IDs or lose accepted jobs.
+- Store only the latest 100 `JobHandle` entries in a bounded deque. Add a thread-safe `clear_history()` operation. History remains in-memory job history and is separate from the persistent `UndoJournal`.
+- Accept an explicit `max_workers`; otherwise read a validated positive integer from `ConfigManager` and fall back to `min(4, os.cpu_count() or 2)`. Reject explicit values below one. Remove the GUI's hardcoded `max_workers=2` so the setting is effective.
+- Add context-manager support. Exiting the context shuts down the executor and waits for submitted work; shutdown remains safe to call more than once. Submissions after shutdown fail clearly.
+- Keep cancellation cooperative through the existing `TaskContext.is_cancelled`; do not claim that a running Python thread can be forcibly stopped.
+- Ensure completion-callback failures are logged and do not silently disappear from the associated future/result handling.
 
-Replace all `print()` and silent `except: pass` with Python `logging`.
+**Acceptance:** A deterministic concurrency test submits at least 50 jobs from multiple threads and verifies unique IDs and complete results. A history test submits more than 100 jobs, confirms only the newest 100 remain, then clears history. Tests also cover explicit/configured/default worker counts, invalid values, callback failure, context-manager shutdown, and submit-after-shutdown.
 
-**Implementation:**
+### 1.2 Structured logging and error visibility — `CORE-05`
 
-```python
-# kosmorph/core/logging.py (NEW FILE)
-import logging
-import sys
+**Files:** New `kosmorph/core/logging.py`; `kosmorph/__main__.py`, `kosmorph/cli/commands.py`, `kosmorph/core/`, affected feature modules, `kosmorph/ui/app.py`
 
-def setup_logging(level: str = "INFO", log_file: str | None = None) -> None:
-    fmt = "%(asctime)s [%(levelname)-7s] %(name)s: %(message)s"
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
-    if log_file:
-        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
-    logging.basicConfig(level=getattr(logging, level.upper()), format=fmt, handlers=handlers)
-```
+- Add a small `setup_logging(level, log_file=None)` helper with timestamp, level, logger name, and message. Initialize it only at application entry points, never as an import-time side effect. Default logs go to stderr; a file handler is opt-in and uses an app-data path.
+- Add `--verbose`/`-v` for CLI diagnostic detail. Keep intentional CLI output on stdout; logging must not corrupt normal or future machine-readable output.
+- Use `logging.getLogger(__name__)` for diagnostic/error reporting. Audit exception handlers and silent fallbacks: report actionable failures through the existing `TaskResult`/CLI/UI path and log diagnostic context. Do not blanket-convert user-facing `print()` calls into logs or suppress exceptions merely to keep the program running.
+- Route GUI log records to the existing log panel through a queue or Tkinter `after` callback; logging handlers must not update widgets directly from worker threads.
+- Log caught task and plugin failures with tracebacks at the boundary, while keeping expected optional-dependency absence or benign cleanup behavior at an appropriate level.
 
-**Adoption plan:**
-- Every module file gets `logger = logging.getLogger(__name__)` at module level.
-- `except Exception` blocks log the error at `logger.error(...)` or `logger.warning(...)` level.
-- CLI gets `--verbose` / `-v` flag mapped to `DEBUG` level.
-- GUI log panel subscribes to a custom `logging.Handler` that feeds `self.log_text`.
+**Acceptance:** CLI normal output remains unchanged on stdout and diagnostics appear on stderr; `--verbose` enables debug records. GUI logging from a worker is rendered on the Tk thread. Tests verify setup is repeatable without duplicate handlers and that failures are both visible to users and diagnosable in logs.
 
-### 1.3 Resilient Plugin Loader
+### 1.3 Crash-resilient and non-overriding plugin loader — `CORE-06`
 
-**File:** `kosmorph/core/plugins.py`
+**Files:** `kosmorph/core/plugins.py`, `kosmorph/core/registry.py`, `tests/test_plugins.py`
 
-```python
-def load_external_plugins(plugin_dir: Path | None = None) -> list[str]:
-    if plugin_dir is None:
-        plugin_dir = app_data_dir() / "plugins"
-    if not plugin_dir.is_dir():
-        return []
+- Keep deterministic sorted discovery, skip underscore-prefixed files, and continue loading after a plugin fails.
+- Validate the import spec/loader before execution. Catch ordinary plugin exceptions at the per-file boundary, log the filename and traceback, and report successful loads using the existing return contract.
+- Make duplicate action IDs explicit errors. A plugin must not silently replace a built-in or previously loaded action.
+- If an import registers actions and then fails, roll back only actions added by that plugin so startup continues without partial registration.
+- Preserve the current behavior for a missing plugins directory and do not execute files outside the selected plugin directory.
 
-    loaded: list[str] = []
-    for file in sorted(plugin_dir.glob("*.py")):
-        if file.name.startswith("_"):
-            continue
-        try:
-            spec = importlib.util.spec_from_file_location(f"kosmorph_plugin_{file.stem}", file)
-            if spec and spec.loader:
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                loaded.append(file.stem)
-                logger.info("Loaded plugin: %s", file.stem)
-        except Exception:
-            logger.exception("Failed to load plugin '%s' — skipping", file.name)
-    return loaded
-```
+**Acceptance:** Tests cover missing directory, valid plugin, broken plugin followed by a valid plugin, duplicate IDs, and a plugin that registers then raises. The application remains usable, successful plugins load, failed plugins leave no partial actions, and each failure is logged.
 
-**Key change:** `try/except` with `logger.exception()` so a broken plugin file logs a warning and the app continues to start.
+### 1.4 Inject `UndoJournal` through task execution — `SAFE-03`
 
-### 1.4 Dependency Injection for UndoJournal
+**Files:** `kosmorph/core/contracts.py`, `kosmorph/core/runner.py`, `kosmorph/modules/organizer/engine.py`, `kosmorph/modules/file_ops/renamer.py`, `tests/test_safety.py`, `tests/test_organizer.py`
 
-Currently `engine.py` and `renamer.py` instantiate `UndoJournal()` inline. This creates untestable, path-coupled code.
+- Add an optional journal to `TaskContext` and a lazy `get_journal()` accessor. If no journal is injected, preserve the current default location through `app_data_dir()`.
+- Let both `TaskRunner.submit()` and `run_sync()` accept an injected journal and pass it into the context, so callers and tests can isolate persistence with `tmp_path`.
+- Replace inline `UndoJournal()` construction in organizer and rename actions with `ctx.get_journal()`. Keep CLI/UI history and undo behavior compatible.
+- Serialize access to a shared journal instance so concurrent task updates cannot interleave its read/modify/write operations.
 
-**Refactor plan:**
+**Acceptance:** Organizer and rename tests inject separate temporary journals, prove that each operation is recorded and undoable, and verify the default path behavior remains unchanged. Concurrent writes through the same injected journal preserve every record.
 
-1. Add `undo_journal: UndoJournal | None` field to `TaskContext`:
-   ```python
-   @dataclass(slots=True)
-   class TaskContext:
-       on_progress: Optional[Callable[[int, int, str], None]] = None
-       is_cancelled: Callable[[], bool] = lambda: False
-       conflict_policy: ConflictPolicy = ConflictPolicy.RENAME
-       dry_run: bool = False
-       undo_journal: Optional["UndoJournal"] = None
+### 1.5 Correct high-impact data-safety and memory issues — `IMG-01`, `SAFE-01`, `SAFE-02`
 
-       def get_journal(self) -> "UndoJournal":
-           if self.undo_journal is None:
-               from kosmorph.core.safety import UndoJournal
-               self.undo_journal = UndoJournal()
-           return self.undo_journal
-   ```
+#### Image metadata stripping without per-pixel object expansion
 
-2. Update `engine.py:249` and `renamer.py:45`:
-   ```python
-   # Before:
-   op_id = UndoJournal().record(...)
-   # After:
-   op_id = ctx.get_journal().record(...)
-   ```
-
-3. Tests inject a journal backed by `tmp_path` via the fixture.
-
-### 1.5 Fix Critical Module Bugs
-
-#### Image EXIF Stripping Memory Bomb
 **File:** `kosmorph/modules/image_tools/editor.py`
 
-```python
-# BEFORE (multi-GB RAM spike):
-if strip_metadata:
-    clean = Image.new(img.mode, img.size)
-    clean.putdata(list(img.getdata()))
-    img = clean
+- Remove `list(img.getdata())`; it creates one Python object per pixel and is the source of the memory spike.
+- Strip EXIF and other private metadata as part of output serialization instead of constructing a second full pixel image. Preserve the ICC color profile when present and preserve the existing output format/quality behavior.
+- Keep cancellation, dry-run, collision policy, and per-file error reporting unchanged.
 
-# AFTER (zero-copy, preserves color profile):
-if strip_metadata:
-    data = img.tobytes()
-    clean = Image.frombytes(img.mode, img.size, data)
-    # Preserve ICC profile if present
-    icc = img.info.get("icc_profile")
-    if icc:
-        clean.info["icc_profile"] = icc
-    img = clean
-```
+**Acceptance:** Tests verify image pixels/output can still be read, EXIF is absent when stripping is requested, ICC data is retained, and metadata remains when stripping is disabled. A documented, reproducible large-image RSS benchmark confirms the implementation does not allocate a Python pixel list or a second full-size image buffer.
 
-#### Safe Duplicate Deletion
-**File:** `kosmorph/modules/file_ops/analyzer.py` (rename to `duplicates.py`)
+#### Duplicate deletion always uses Trash
 
-```python
-# Add send2trash as optional dependency
-try:
-    from send2trash import send2trash as _trash
-    _HAS_TRASH = True
-except ImportError:
-    _HAS_TRASH = False
+**Files:** Rename `kosmorph/modules/file_ops/analyzer.py` to `kosmorph/modules/file_ops/duplicates.py`; update `kosmorph/modules/file_ops/__init__.py`, `pyproject.toml`, and callers/tests.
 
-# In delete loop:
-if delete_duplicates and not ctx.dry_run:
-    for p in to_remove:
-        try:
-            if _HAS_TRASH:
-                _trash(str(p))
-            else:
-                p.unlink()
-            deleted_count += 1
-        except OSError as exc:
-            errors.append(f"{p.name}: {exc}")
-```
+- Add `send2trash` as a required runtime dependency because deletion must be safe by default.
+- Route every confirmed duplicate deletion through OS Trash. If Trash is unavailable or rejects a file, return an explicit per-file error and leave that file in place; never fall back to `Path.unlink()`.
+- Preserve dry-run behavior, duplicate grouping, keep strategies, and accurate deleted/error counts.
+- Update imports and references for the module rename; keep the registered action ID `files.find_duplicates` stable.
 
-Add `send2trash` to `pyproject.toml` dependencies (not optional — safety matters).
+**Acceptance:** Tests mock successful and failing Trash calls, confirm dry-run never deletes, confirm failures leave files intact, and ensure the direct permanent-unlink path is not used. All imports and registered action discovery continue to work after the rename.
 
-### 1.6 Expand Test Coverage Target: 70%+
+### 1.6 Focused regression suite and coverage gate — `TEST-02`, `TEST-03`
 
-**New test files to create:**
+Add focused tests, reusing temporary paths and generated fixtures; optional external programs must be mocked or explicitly skipped rather than required on CI.
 
-| Test File | Covers |
-|-----------|--------|
-| `tests/test_registry.py` | Action registration, search, matching, duplicate ID rejection |
-| `tests/test_safety.py` | `atomic_output`, `resolve_destination` with all conflict policies, `UndoJournal` CRUD |
-| `tests/test_cli.py` | Argument parsing, exit codes, `--version`, error messages |
-| `tests/test_converters.py` | Image conversion (PNG→WEBP→JPG round-trip), structured data (JSON↔CSV↔YAML), Markdown→HTML |
-| `tests/test_pdf_tools.py` | Merge, split, rotate, compress, encrypt (using small test PDFs generated in fixture) |
-| `tests/test_organizer.py` | All 3 strategies (extension/date/size), ignore rules, recursive scan, symlink cycle detection |
-| `tests/test_duplicates.py` | Two-pass detection, all keep strategies, delete with trash, empty-dir cleanup |
-| `tests/test_plugins.py` | Valid plugin loading, broken plugin resilience, plugin overriding built-in action |
-| `tests/test_config.py` | Default values, load/save round-trip, `app_config_dir()` resolution |
+| Test file | Required coverage |
+|-----------|-------------------|
+| `tests/test_runner.py` | Concurrent IDs, bounded/clearable history, worker validation, callbacks, shutdown lifecycle |
+| `tests/test_registry.py` | Registration, lookup, search, matching, duplicate-ID rejection |
+| `tests/test_safety.py` | Atomic writes, conflict policies, journal record/list/undo, injected and concurrent journal use |
+| `tests/test_plugins.py` | Isolated import failures, successful continuation, duplicate IDs, partial-registration rollback |
+| `tests/test_duplicates.py` | Hash grouping, keep strategies, dry-run, Trash success/failure, empty directories |
+| `tests/test_image_tools.py` | Metadata removal/preservation, output pixels, resizing, large-image benchmark |
+| `tests/test_cli.py` | Parser behavior, exit status, errors, stdout/stderr separation, verbose logging |
+| `tests/test_converters.py` | Representative image, structured-data, and Markdown conversions |
+| `tests/test_pdf_tools.py` | Existing merge/split/rotate/compress/encrypt actions with small generated PDFs |
+| `tests/test_organizer.py` | Strategies, ignore rules, recursion/depth, cancellation, undo |
+| `tests/test_config.py` | Defaults, load/save, invalid worker setting, path resolution |
 
-**Tooling:**
-```toml
-# pyproject.toml additions
-[tool.pytest.ini_options]
-addopts = "--cov=kosmorph --cov-report=term-missing --cov-fail-under=70"
-```
+- Keep the existing `pytest-cov` development dependency and add a CI coverage gate: `--cov=kosmorph --cov-report=term-missing --cov-fail-under=70`.
+- Measure coverage for the package, not only the new tests; do not exclude untested modules just to reach the threshold.
+- Retain the existing Ruff and mypy CI checks and the Python 3.10–3.13 / Linux, macOS, Windows test matrix.
 
-### Phase 1 Deliverables Checklist
+**Acceptance:** The full CI matrix passes; package coverage is at least 70%; `ruff` and `mypy` pass; tests are deterministic and do not write outside temporary directories.
 
-- [ ] `TaskRunner` is thread-safe with bounded history
-- [ ] Structured `logging` throughout — no bare `print()` or silent `except: pass`
-- [ ] Plugin loader is crash-resilient
-- [ ] `UndoJournal` is injectable through `TaskContext`
-- [ ] Image EXIF stripping fixed (memory-safe, color-preserving)
-- [ ] Duplicate deletion uses OS Trash by default
-- [ ] Test coverage ≥ 70% with 9+ test modules
-- [ ] `analyzer.py` renamed to `duplicates.py`
+### Phase 1 delivery sequence
+
+| Sprint | Focus | Deliverables |
+|--------|-------|--------------|
+| Sprint 2 — Core Reliability | `CORE-04`, `CORE-05`, `CORE-06`, `SAFE-01`, `SAFE-02` | Runner lifecycle/concurrency, logging entry points, resilient plugin loading, Trash-backed duplicate cleanup and module rename |
+| Sprint 3 — Test & Memory Hardening | `SAFE-03`, `IMG-01`, `TEST-02`, `TEST-03` | Injectable journal, image memory fix, focused suite, 70% coverage gate, successful cross-platform CI, `v0.4.0` readiness |
+
+### Phase 1 Definition of Done
+
+- [ ] `TaskRunner` IDs/history are race-safe, history is capped at 100 and clearable, worker count is validated/configurable, and shutdown behavior is tested.
+- [ ] Logging is initialized at application entry points; intentional CLI output remains on stdout; GUI handlers are thread-safe; actionable failures are not silently swallowed.
+- [ ] A failing plugin cannot prevent later plugins or app startup; duplicate registrations cannot replace existing actions; failed imports leave no partial registrations.
+- [ ] Organizer and rename actions use an injectable `UndoJournal`; history and undo work with both injected and default journals.
+- [ ] Image metadata stripping avoids per-pixel Python lists and extra full-image copies while preserving ICC profiles and output correctness.
+- [ ] Duplicate deletion uses OS Trash only; unavailable/failed Trash reports an error and never permanently unlinks files.
+- [ ] `analyzer.py` is renamed and all imports/callers/tests use `duplicates.py`; `files.find_duplicates` remains stable.
+- [ ] Package test coverage is at least 70%, and all CI OS/Python jobs, Ruff, and mypy pass.
+- [ ] Update `CHANGELOG.md`, verify package metadata/dependencies, and tag the completed phase as `v0.4.0`.
 
 ---
 
@@ -1313,8 +1242,9 @@ Follow [SemVer](https://semver.org/):
 
 | Path | Purpose |
 |------|---------|
-| `kosmorph/core/log.py` | Structured logging setup |
-| `kosmorph/modules/file_ops/duplicates.py` | Moved from `analyzer.py`, with Trash support |
+| `kosmorph/core/logging.py` | Structured logging setup and GUI-safe log forwarding |
+| `kosmorph/modules/file_ops/duplicates.py` | Renamed from `analyzer.py`; duplicate detection with Trash-only deletion |
+| `tests/test_runner.py` | Runner concurrency, history, worker configuration, and lifecycle |
 | `tests/test_registry.py` | Registry unit tests |
 | `tests/test_safety.py` | Safety module tests |
 | `tests/test_cli.py` | CLI tests |
@@ -1322,6 +1252,7 @@ Follow [SemVer](https://semver.org/):
 | `tests/test_pdf_tools.py` | PDF tool tests |
 | `tests/test_organizer.py` | Organizer engine tests |
 | `tests/test_duplicates.py` | Duplicate detection tests |
+| `tests/test_image_tools.py` | Image metadata and memory behavior |
 | `tests/test_plugins.py` | Plugin loader tests |
 | `tests/test_config.py` | Config manager tests |
 
@@ -1399,36 +1330,40 @@ Follow [SemVer](https://semver.org/):
 
 | Path | Phase | Change Summary |
 |------|-------|---------------|
-| `pyproject.toml` | 0, 1, 2 | Rename to kosmorph (`0.3.0`), add ruff/mypy/pytest config, add new deps |
+| `pyproject.toml` | 0, 1, 2 | Rename to kosmorph (`0.3.0`), add quality config, Phase 1 `send2trash` dependency and coverage gate, later feature deps |
 | `kosmorph/__init__.py` | 0 | Update `__app_name__` and `__version__` |
 | `kosmorph/__main__.py` | 0 | No change needed |
 | `kosmorph/core/__init__.py` | 0 | Re-export `paths.py` helpers |
 | `kosmorph/core/paths.py` | 0 | Centralized XDG/Windows paths + `plugins_dir()` |
-| `kosmorph/core/safety.py` | 0, 1 | Use `paths.py`, rename temp prefix, native docstring, injectable journal |
-| `kosmorph/core/config.py` | 0 | Use `paths.py` (`app_config_dir`) |
-| `kosmorph/core/plugins.py` | 0, 1 | Use `paths.py` (`plugins_dir()`), `kosmorph_plugin_` prefix, add error handling |
-| `kosmorph/core/runner.py` | 0, 1 | Update thread name prefix (`kosmorph`); Phase 1: thread safety, bounded history, context manager |
-| `kosmorph/core/contracts.py` | 0, 1 | Named `_never_cancelled` default; Phase 1: add `undo_journal` to `TaskContext` |
-| `kosmorph/core/registry.py` | 0, 2 | Rebrand error string (`Kosmorph`), typing; Phase 2: parameter schema support |
+| `kosmorph/core/safety.py` | 0, 1 | Use `paths.py`, rename temp prefix, native docstring, serialize shared journal access |
+| `kosmorph/core/config.py` | 0, 1 | Use `paths.py` (`app_config_dir`) and add a validated worker-count setting |
+| `kosmorph/core/logging.py` | 1 | Configure structured logging and thread-safe GUI forwarding |
+| `kosmorph/core/plugins.py` | 0, 1 | Use `paths.py` (`plugins_dir()`), `kosmorph_plugin_` prefix, isolate failed plugins and reject duplicate action IDs |
+| `kosmorph/core/runner.py` | 0, 1 | Update thread name prefix (`kosmorph`); Phase 1: concurrency safety, bounded history, validated worker count, context manager, journal injection |
+| `kosmorph/core/contracts.py` | 0, 1 | Named `_never_cancelled` default; Phase 1: optional injectable `UndoJournal` and lazy accessor on `TaskContext` |
+| `kosmorph/core/registry.py` | 0, 1, 2 | Rebrand error string (`Kosmorph`); Phase 1: reject duplicate action IDs; Phase 2: parameter schema support |
 | `kosmorph/core/backends.py` | 0, 2 | Clean `ms_office` version typing; Phase 2: probe used backends |
-| `kosmorph/cli/commands.py` | 0, 2, 3 | Rebrand, dynamic subcommands, `--json`/`--quiet` |
+| `kosmorph/cli/commands.py` | 0, 1, 2, 3 | Rebrand, Phase 1 logging/`--verbose`, dynamic subcommands, `--json`/`--quiet` |
 | `kosmorph/ui/__init__.py` | 0 | Export `KosmorphApp` |
-| `kosmorph/ui/app.py` | 0, 2, 3 | Rebrand (`KosmorphApp`), centralized diagnostics paths; Phase 2–3 UI overhaul |
+| `kosmorph/ui/app.py` | 0, 1, 2, 3 | Rebrand (`KosmorphApp`), centralized paths, Phase 1 configured workers/log forwarding; Phase 2–3 UI overhaul |
 | `kosmorph/ui/theme.py` | 3 | Platform-aware fonts, HiDPI |
 | `kosmorph/modules/converters/documents.py` | 0 | Update optional extra hint (`kosmorph[docx]`) |
-| `kosmorph/modules/image_tools/editor.py` | 1 | Fix EXIF memory bomb |
+| `kosmorph/modules/image_tools/editor.py` | 1 | Strip metadata during serialization without per-pixel object expansion or a second full image copy |
 | `kosmorph/modules/organizer/engine.py` | 0, 1 | Native docstring; Phase 1: use injected journal |
 | `kosmorph/modules/organizer/ignore.py` | 0 | `.kosmorphignore` only, `.kosmorph` ignore dir, `app_config_dir()` |
 | `kosmorph/modules/organizer/watcher.py` | 0 | Dynamic `app_data_dir()` helpers, `kosmorph.watch` logger, native docstring |
 | `kosmorph/modules/organizer/config_loader.py` | 0 | `[kosmorph]` TOML only, `app_config_dir()`, native docstring |
 | `kosmorph/modules/organizer/{categories,mime_detect}.py` | 0 | Native Kosmorph docstrings |
 | `kosmorph/modules/file_ops/{analyzer,empty_dirs}.py` | 0 | Native Kosmorph docstrings |
+| `kosmorph/modules/file_ops/duplicates.py` | 1 | Rename from `analyzer.py`; use OS Trash only for deletion |
+| `kosmorph/modules/file_ops/__init__.py` | 1 | Import renamed duplicates module |
 | `kosmorph/modules/file_ops/renamer.py` | 1 | Use injected journal |
+| `.github/workflows/ci.yml` | 1 | Enforce the package coverage threshold on the existing test matrix |
 | `kosmorph/modules/file_ops/archives.py` | 2 | Add extract action |
 | `packaging/arch/PKGBUILD` | 0 | Rebrand to `kosmorph`, update `url`, `pkgver`, and `kosmorph.desktop` |
 | `.github/workflows/release.yml` | 0, 4 | Fix broken refs, full multi-platform pipeline |
 | `.gitignore` | 0 | Verified `__pycache__/`, `*.py[cod]`, `dist/`, `*.egg-info/` |
-| `README.md` | 0, 3 | Rebrand CLI/plugin/structure refs (Phase 0); full rewrite with screenshots (Phase 3) |
+| `README.md` | 0, 1, 3 | Rebrand and update structure (Phase 0); document Phase 1 runtime dependency/safe deletion; full rewrite with screenshots (Phase 3) |
 
 ### Files to Rename
 
@@ -1609,8 +1544,8 @@ gantt
     section Phase 0
     Sprint 1: Rebrand, Paths, Test Fix, CI       :s1, 2026-11-24, 14d
     section Phase 1
-    Sprint 2: Thread-Safe Runner, Logging, Safe Del :s2, after s1, 14d
-    Sprint 3: Memory Fixes, 70% Test Suite       :s3, after s2, 14d
+    Sprint 2: Runner, Logging, Plugin and Trash Safety :s2, after s1, 14d
+    Sprint 3: Journal DI, Image Memory, 70% Coverage   :s3, after s2, 14d
     section Phase 2
     Sprint 4: Dynamic CLI, PDF Tools Complete    :s4, after s3, 14d
     Sprint 5: Image Tools, HEIC/SVG, OCR         :s5, after s4, 14d
@@ -1623,7 +1558,7 @@ gantt
     Sprint 10: Packaging, PyPI, v1.0 Release     :s10, after s9, 14d
 ```
 
-### Sprint 1 (Weeks 1–2) — "Clean Foundation" → `v0.3.0` ✅ (Branch: `phase-0/foundation-repair`)
+### Sprint 1 (Weeks 1–2) — "Clean Foundation" → `v0.3.0` ✅ (Merged to `main` via PR #7)
 - **Goal:** Complete rebrand, native FOLDR integration, path centralization, green tests & CI setup.
 - **Key Tickets:**
   - `CORE-01` ✅: Created `kosmorph/core/paths.py` (`app_data_dir`, `app_config_dir`, `plugins_dir`, `ensure_dir`).
@@ -1634,24 +1569,24 @@ gantt
   - `REPO-01` ✅: Verified `.gitignore` / clean git tree, removed `requirements.txt`, added `.pre-commit-config.yaml` and `CHANGELOG.md`.
 - **Definition of Done:** `pytest` passes locally (9/9) and across all 3 platforms in GitHub Actions upon push; repository contains zero active references to `kosmos` or `PyUtilSuite` (MIT attribution for FOLDR preserved in `LICENSE` & `README.md`).
 
-### Sprint 2 (Weeks 3–4) — "Core Reliability"
-- **Goal:** Concurrency safety, structured logging, safe deletion.
+### Sprint 2 — "Core Reliability" (First two weeks after Phase 0)
+- **Goal:** Concurrency-safe task execution, observable failures, isolated plugins, safe duplicate deletion.
 - **Key Tickets:**
-  - `CORE-04`: Make `TaskRunner` thread-safe with bounded history (`deque(maxlen=100)`).
-  - `CORE-05`: Implement `kosmorph/core/log.py` and replace all `print()` with `logging`.
-  - `CORE-06`: Add `try/except` boundary to plugin loader with error logging.
-  - `SAFE-01`: Add `send2trash` dependency; update duplicate detection to trash files instead of unlinking.
-  - `SAFE-02`: Rename `analyzer.py` → `duplicates.py`.
-- **Definition of Done:** Running 10 concurrent tasks does not crash or corrupt history; deleting duplicates sends them to OS Recycle Bin/Trash.
+  - `CORE-04`: Lock job ID/history updates, cap history at 100, add `clear_history()`, configurable validated worker count, and safe context-manager shutdown.
+  - `CORE-05`: Add `kosmorph/core/logging.py`, entry-point configuration, CLI `--verbose`, and Tk-thread-safe forwarding; preserve intentional stdout output.
+  - `CORE-06`: Isolate plugin import/registration failures, log tracebacks, continue loading, and reject/roll back duplicate or partial registrations.
+  - `SAFE-01`: Add required `send2trash` dependency; route duplicate deletion to Trash only and report failures without unlink fallback.
+  - `SAFE-02`: Rename `analyzer.py` → `duplicates.py` and update package imports.
+- **Exit check:** Runner concurrency/lifecycle tests, plugin failure/duplicate tests, stdout/stderr checks, and Trash success/failure tests pass; no regression to existing actions.
 
-### Sprint 3 (Weeks 5–6) — "Test & Memory Hardening" → Tag: `v0.4.0`
-- **Goal:** Zero memory leaks, injectable undo journal, 70% test coverage.
+### Sprint 3 — "Test & Memory Hardening" (Next two weeks) → Tag: `v0.4.0`
+- **Goal:** Injectable undo journal, bounded image memory behavior, and a coverage-backed regression suite.
 - **Key Tickets:**
-  - `IMG-01`: Fix EXIF stripping memory bomb in `editor.py` (zero-copy buffer).
-  - `SAFE-03`: Inject `UndoJournal` through `TaskContext`.
-  - `TEST-02`: Write unit tests for converters, PDF tools, registry, CLI parser, config manager.
-  - `TEST-03`: Configure coverage gate (`--cov-fail-under=70`) in CI.
-- **Definition of Done:** Profiler shows `< 50MB` RAM usage processing 50 large JPEG images; code coverage exceeds 70%.
+  - `SAFE-03`: Add lazy journal access to `TaskContext`; inject journals through both `TaskRunner` execution paths and serialize shared-instance access.
+  - `IMG-01`: Remove `list(img.getdata())`; strip metadata during serialization, preserve ICC profile, and validate memory with a reproducible large-image RSS benchmark.
+  - `TEST-02`: Add focused runner, safety, registry, CLI, plugin, duplicate, image, organizer, converter, PDF, and config tests using temporary files and generated fixtures.
+  - `TEST-03`: Enforce `--cov=kosmorph --cov-report=term-missing --cov-fail-under=70` in CI without excluding untested package modules.
+- **Definition of Done:** Injected/default journal workflows pass, image content and metadata behavior are verified, the documented RSS benchmark shows no Python per-pixel list or explicit second full-image copy, package coverage is at least 70%, and all supported OS/Python CI jobs plus Ruff and mypy pass.
 
 ### Sprint 4 (Weeks 7–8) — "Dynamic CLI & PDF Suite"
 - **Goal:** Fully dynamic CLI subcommand generator; complete PDF manipulation suite.
@@ -1825,6 +1760,7 @@ As a system file utility, Kosmorph has read and write access to sensitive user f
 
 > [!IMPORTANT]
 > **Next Steps for the Team:**
-> 1. Push `phase-0/foundation-repair`, verify GitHub Actions CI is green across Linux/macOS/Windows, and merge to `main` (tag `v0.3.0`).
-> 2. Begin **Sprint 2 (Phase 1 — Architectural Hardening)**: thread-safe `TaskRunner`, structured logging (`kosmorph/core/log.py`), resilient plugin loader, injectable `UndoJournal`, and Trash-safe duplicate deletion.
-> 3. Follow the SemVer git strategy (`main` / `develop` / `phase-*` / `feature/*`) outlined above.
+> 1. Create a Phase 1 working branch from the verified `main` state.
+> 2. Start Sprint 2 with runner lifecycle, logging, plugin resilience, and Trash-only duplicate deletion.
+> 3. Start Sprint 3 after Sprint 2 acceptance checks pass; finish journal injection, image memory work, test coverage, and the `v0.4.0` CI/release gate.
+> 4. Follow the SemVer git strategy (`main` / `develop` / `phase-*` / `feature/*`) outlined above.
