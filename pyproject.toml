@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kosmorph"
-version = "0.3.0"
+version = "0.4.0"
 description = "Cross-platform, zero-bloat file conversion, smart folder organization, and document utility suite."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,6 +29,7 @@ dependencies = [
     "PyMuPDF>=1.24.0",
     "PyYAML>=6.0",
     "Markdown>=3.5",
+    "send2trash>=1.8.3",
 ]
 
 [project.optional-dependencies]
@@ -81,3 +82,10 @@ warn_return_any = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["kosmorph"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 70

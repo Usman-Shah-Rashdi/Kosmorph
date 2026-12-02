@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 from datetime import datetime
 from pathlib import Path
 
 from kosmorph.core.contracts import ConflictPolicy, MoveOperation, TaskContext, TaskResult
 from kosmorph.core.registry import register_action
-from kosmorph.core.safety import UndoJournal, resolve_destination
+from kosmorph.core.safety import resolve_destination
 
 from .config_loader import load_category_template
 from .ignore import IgnoreRules
 from .mime_detect import category_from_mime
+
+logger = logging.getLogger(__name__)
 
 
 def _classify_file(
@@ -70,7 +73,8 @@ def _collect_subdirs(
     collected: list[Path] = []
     try:
         children = list(base.iterdir())
-    except PermissionError:
+    except PermissionError as exc:
+        logger.warning("Permission denied scanning %s: %s", base, exc)
         return collected
 
     for child in children:
@@ -139,7 +143,8 @@ def plan_organization(
     for directory in dirs_to_scan:
         try:
             entries = list(directory.iterdir())
-        except PermissionError:
+        except PermissionError as exc:
+            logger.warning("Permission denied listing %s: %s", directory, exc)
             continue
 
         for entry in entries:
@@ -235,6 +240,7 @@ def organize_folder(
             shutil.move(str(op.source), str(op.destination))
             completed.append(op)
         except OSError as exc:
+            logger.warning("Failed to move %s -> %s: %s", op.source, op.destination, exc)
             errors.append(f"{op.source.name}: {exc}")
 
     # Clean up any newly created folder that remained empty
@@ -242,12 +248,12 @@ def organize_folder(
         try:
             if folder.is_dir() and not any(folder.iterdir()):
                 folder.rmdir()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Could not remove empty directory %s: %s", folder, exc)
 
     op_id = None
     if completed:
-        op_id = UndoJournal().record(
+        op_id = ctx.get_journal().record(
             "organizer.sort",
             completed,
             base_dir=base,

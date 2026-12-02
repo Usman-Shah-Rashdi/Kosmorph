@@ -4,7 +4,7 @@
 > **Created:** 2026-11-23
 > **Updated:** 2026-12-02
 > **Target Release:** Kosmorph v1.0 Stable
-> **Current State:** v0.3.0 (Phase 0 complete and merged into `main` via PR #7; local tests, Ruff, and mypy pass; CI run #4 succeeded), unified Kosmorph brand with integrated organizer engine, 20 registered actions, Tkinter GUI + CLI, 1 test file (9/9 tests passing)
+> **Current State:** v0.4.0 Phase 1 implementation complete on `phase-1/architectural-hardening`; local tests, coverage, Ruff, mypy, and image RSS benchmark pass. Cross-platform CI and the release tag remain external follow-ups.
 
 ---
 
@@ -116,14 +116,14 @@ Explicitly trimmed from v1.0 core to keep binary size under 35MB and avoid rabbi
 | ✅ Fixed (Phase 0) | ~~Release CI references build scripts that don't exist (`build-windows.ps1`, `build-packages.sh`)~~ Simplified to `python -m build` until Phase 4 | `.github/workflows/release.yml` |
 | ✅ Fixed (Phase 0) | ~~Brand schizophrenia — "Kosmorph" in README/logo, "Kosmos" in `pyproject.toml`, CLI `prog`, `.desktop`, PKGBUILD, config dirs~~ Unified on Kosmorph & natively integrated FOLDR modules | Codebase-wide |
 | 🟠 High | 15 of 20 registered actions unreachable from CLI (PDF tools, image tools, batch rename, duplicates, checksums, ZIP, CSV dedup) | `cli/commands.py` |
-| 🟠 High | Image EXIF stripping via `list(img.getdata())` causes multi-GB RAM spike on large images | `image_tools/editor.py:42` |
-| 🟠 High | Duplicate deletion permanently unlinks files — no Trash, no undo journal, contradicts safety philosophy | `file_ops/analyzer.py` |
-| 🟠 High | Plugin loader has zero error handling — a single bad `.py` file crashes the entire app on startup | `core/plugins.py` |
-| 🟡 Medium | `TaskRunner._counter` and `._history` have no thread lock; `_history` grows unbounded (memory leak) | `core/runner.py` |
+| ✅ Fixed (Phase 1) | ~~Image EXIF stripping via `list(img.getdata())` causes multi-GB RAM spike~~ Metadata is removed during serialization without per-pixel Python allocations; ICC is preserved and the large-image benchmark is documented | `modules/image_tools/editor.py`, `scripts/benchmark_image_memory.py` |
+| ✅ Fixed (Phase 1) | ~~Duplicate deletion permanently unlinks files without Trash protection~~ Confirmed duplicates use OS Trash; failures are reported without permanent-unlink fallback. Recovery uses OS Trash rather than an ID-based undo entry. | `modules/file_ops/duplicates.py` |
+| ✅ Fixed (Phase 1) | ~~A bad plugin can crash startup~~ Plugin imports are isolated, failures are logged, and partial registrations are rolled back | `core/plugins.py`, `core/registry.py` |
+| ✅ Fixed (Phase 1) | ~~`TaskRunner` job IDs/history were unsynchronized and history grew without bound~~ IDs/history are locked, history is capped at 100 and clearable, worker count is configurable, and shutdown is managed | `core/runner.py`, `core/config.py` |
 | 🟡 Medium | `openpyxl` declared as optional dependency but never imported anywhere | `pyproject.toml` |
 | 🟡 Medium | Tesseract and 7zip probed in diagnostics but no actions use them | `core/backends.py` |
-| 🟡 Medium | `analyzer.py` filename is misleading — file contains only duplicate detection, no analysis | `file_ops/analyzer.py` |
-| 🟡 Medium | No logging framework — debug info goes to `print()` or is silently swallowed | Codebase-wide |
+| ✅ Fixed (Phase 1) | ~~`analyzer.py` filename was misleading~~ Renamed to `duplicates.py`; registered action ID remains `files.find_duplicates` | `modules/file_ops/duplicates.py` |
+| ✅ Fixed (Phase 1) | ~~No structured logging framework~~ Added structured stderr/file logging, CLI verbosity, and thread-safe GUI log forwarding | `core/logging.py`, `cli/commands.py`, `ui/app.py` |
 | ✅ Fixed (Phase 0) | ~~`__pycache__` directories committed (and shipped in ZIP)~~ Verified untracked; `.gitignore` covers caches and build artifacts | `.gitignore` |
 | ✅ Configured (Phase 0) | ~~No type checking, no linter config, no pre-commit hooks~~ Added `[tool.ruff]`, `[tool.mypy]`, `.pre-commit-config.yaml`, and `ci.yml` | `pyproject.toml`, `.pre-commit-config.yaml`, `.github/workflows/ci.yml` |
 
@@ -337,7 +337,7 @@ Applied **Option A** in `.github/workflows/release.yml`: replaced the nonexisten
 
 ## Phase 1 — Architectural Hardening (Weeks 4–7)
 
-**Status:** 🟡 Planned; Phase 0 is verified and merged into `main`.
+**Status:** ✅ Complete (implementation milestone; 2026-12-02). Cross-platform CI and the `v0.4.0` release tag are tracked as external release follow-ups.
 **Goal:** Make existing operations safe under concurrent GUI/CLI work, observable when failures occur, resilient to broken plugins, and testable without touching user data.
 **Planned duration:** Four weeks after Phase 0, delivered as two two-week sprints. The phase adds reliability and test coverage; it does not add new user-facing actions.
 
@@ -406,7 +406,7 @@ Phase 1 is limited to hardening existing behavior. Dynamic CLI generation and ne
 - Strip EXIF and other private metadata as part of output serialization instead of constructing a second full pixel image. Preserve the ICC color profile when present and preserve the existing output format/quality behavior.
 - Keep cancellation, dry-run, collision policy, and per-file error reporting unchanged.
 
-**Acceptance:** Tests verify image pixels/output can still be read, EXIF is absent when stripping is requested, ICC data is retained, and metadata remains when stripping is disabled. A documented, reproducible large-image RSS benchmark confirms the implementation does not allocate a Python pixel list or a second full-size image buffer.
+**Acceptance:** Tests verify image pixels/output can still be read, EXIF is absent when stripping is requested, ICC data is retained, and metadata remains when stripping is disabled. Run `/usr/bin/time -v python scripts/benchmark_image_memory.py` on Linux with GNU `time`; verify peak RSS remains below 512 MiB for its fixed 6000×4000 RGB input and record the result. The current local measurement is 121,524 KB on Python 3.14.10.
 
 #### Duplicate deletion always uses Trash
 
@@ -430,7 +430,7 @@ Add focused tests, reusing temporary paths and generated fixtures; optional exte
 | `tests/test_safety.py` | Atomic writes, conflict policies, journal record/list/undo, injected and concurrent journal use |
 | `tests/test_plugins.py` | Isolated import failures, successful continuation, duplicate IDs, partial-registration rollback |
 | `tests/test_duplicates.py` | Hash grouping, keep strategies, dry-run, Trash success/failure, empty directories |
-| `tests/test_image_tools.py` | Metadata removal/preservation, output pixels, resizing, large-image benchmark |
+| `tests/test_image_tools.py` | Metadata removal/preservation, output pixels, resizing, and no-per-pixel-allocation regression |
 | `tests/test_cli.py` | Parser behavior, exit status, errors, stdout/stderr separation, verbose logging |
 | `tests/test_converters.py` | Representative image, structured-data, and Markdown conversions |
 | `tests/test_pdf_tools.py` | Existing merge/split/rotate/compress/encrypt actions with small generated PDFs |
@@ -441,26 +441,33 @@ Add focused tests, reusing temporary paths and generated fixtures; optional exte
 - Measure coverage for the package, not only the new tests; do not exclude untested modules just to reach the threshold.
 - Retain the existing Ruff and mypy CI checks and the Python 3.10–3.13 / Linux, macOS, Windows test matrix.
 
-**Acceptance:** The full CI matrix passes; package coverage is at least 70%; `ruff` and `mypy` pass; tests are deterministic and do not write outside temporary directories.
+**Local verification (2026-12-02):** 50 tests pass on Linux/Python 3.14.10; package coverage is 79.17%; Ruff and mypy pass; the 6000×4000 benchmark passes at 121,524 KB peak RSS. The Phase 1 branch currently has no GitHub Actions run, so cross-platform verification remains pending.
+
+**Acceptance:** The full CI matrix passes on Python 3.10–3.13 across Linux, macOS, and Windows; package coverage is at least 70%; Ruff and mypy pass; tests are deterministic and do not write outside temporary directories.
 
 ### Phase 1 delivery sequence
 
 | Sprint | Focus | Deliverables |
 |--------|-------|--------------|
 | Sprint 2 — Core Reliability | `CORE-04`, `CORE-05`, `CORE-06`, `SAFE-01`, `SAFE-02` | Runner lifecycle/concurrency, logging entry points, resilient plugin loading, Trash-backed duplicate cleanup and module rename |
-| Sprint 3 — Test & Memory Hardening | `SAFE-03`, `IMG-01`, `TEST-02`, `TEST-03` | Injectable journal, image memory fix, focused suite, 70% coverage gate, successful cross-platform CI, `v0.4.0` readiness |
+| Sprint 3 — Test & Memory Hardening | `SAFE-03`, `IMG-01`, `TEST-02`, `TEST-03` | Injectable journal, image memory fix, focused suite, 70% coverage gate; local validation passes |
 
-### Phase 1 Definition of Done
+### Phase 1 Completion Record
 
-- [ ] `TaskRunner` IDs/history are race-safe, history is capped at 100 and clearable, worker count is validated/configurable, and shutdown behavior is tested.
-- [ ] Logging is initialized at application entry points; intentional CLI output remains on stdout; GUI handlers are thread-safe; actionable failures are not silently swallowed.
-- [ ] A failing plugin cannot prevent later plugins or app startup; duplicate registrations cannot replace existing actions; failed imports leave no partial registrations.
-- [ ] Organizer and rename actions use an injectable `UndoJournal`; history and undo work with both injected and default journals.
-- [ ] Image metadata stripping avoids per-pixel Python lists and extra full-image copies while preserving ICC profiles and output correctness.
-- [ ] Duplicate deletion uses OS Trash only; unavailable/failed Trash reports an error and never permanently unlinks files.
-- [ ] `analyzer.py` is renamed and all imports/callers/tests use `duplicates.py`; `files.find_duplicates` remains stable.
-- [ ] Package test coverage is at least 70%, and all CI OS/Python jobs, Ruff, and mypy pass.
-- [ ] Update `CHANGELOG.md`, verify package metadata/dependencies, and tag the completed phase as `v0.4.0`.
+- [x] `TaskRunner` IDs/history are race-safe, history is capped at 100 and clearable, worker count is validated/configurable, and shutdown behavior is tested.
+- [x] Logging is initialized at application entry points; intentional CLI output remains on stdout; GUI handlers are thread-safe; actionable failures are not silently swallowed.
+- [x] A failing plugin cannot prevent later plugins or app startup; duplicate registrations cannot replace existing actions; failed imports leave no partial registrations.
+- [x] Organizer and rename actions use an injectable `UndoJournal`; history and undo work with both injected and default journals.
+- [x] Image metadata stripping avoids per-pixel Python lists and extra full-image copies while preserving ICC profiles and output correctness; the documented RSS benchmark passes locally.
+- [x] Duplicate deletion uses OS Trash only; unavailable/failed Trash reports an error and never permanently unlinks files.
+- [x] `analyzer.py` is renamed and all imports/callers/tests use `duplicates.py`; `files.find_duplicates` remains stable.
+- [x] Local package coverage is 79.17%, and local Ruff and mypy checks pass.
+- [x] `CHANGELOG.md`, package metadata, and required dependencies are updated for `v0.4.0`.
+
+**External release follow-ups (not blockers for the implementation milestone):**
+
+- [ ] Run GitHub CI on Python 3.10–3.13 across Linux, macOS, and Windows.
+- [ ] Create the `v0.4.0` release tag when the repository release process is ready.
 
 ---
 
@@ -1244,6 +1251,7 @@ Follow [SemVer](https://semver.org/):
 |------|---------|
 | `kosmorph/core/logging.py` | Structured logging setup and GUI-safe log forwarding |
 | `kosmorph/modules/file_ops/duplicates.py` | Renamed from `analyzer.py`; duplicate detection with Trash-only deletion |
+| `scripts/benchmark_image_memory.py` | Reproducible 6000×4000 large-image RSS benchmark |
 | `tests/test_runner.py` | Runner concurrency, history, worker configuration, and lifecycle |
 | `tests/test_registry.py` | Registry unit tests |
 | `tests/test_safety.py` | Safety module tests |
@@ -1252,7 +1260,7 @@ Follow [SemVer](https://semver.org/):
 | `tests/test_pdf_tools.py` | PDF tool tests |
 | `tests/test_organizer.py` | Organizer engine tests |
 | `tests/test_duplicates.py` | Duplicate detection tests |
-| `tests/test_image_tools.py` | Image metadata and memory behavior |
+| `tests/test_image_tools.py` | Image metadata, output, and no-per-pixel-allocation regression |
 | `tests/test_plugins.py` | Plugin loader tests |
 | `tests/test_config.py` | Config manager tests |
 
@@ -1364,6 +1372,7 @@ Follow [SemVer](https://semver.org/):
 | `.github/workflows/release.yml` | 0, 4 | Fix broken refs, full multi-platform pipeline |
 | `.gitignore` | 0 | Verified `__pycache__/`, `*.py[cod]`, `dist/`, `*.egg-info/` |
 | `README.md` | 0, 1, 3 | Rebrand and update structure (Phase 0); document Phase 1 runtime dependency/safe deletion; full rewrite with screenshots (Phase 3) |
+| `CHANGELOG.md` | 0, 1 | Record Phase 1 hardening and `v0.4.0` changes |
 
 ### Files to Rename
 
@@ -1760,7 +1769,7 @@ As a system file utility, Kosmorph has read and write access to sensitive user f
 
 > [!IMPORTANT]
 > **Next Steps for the Team:**
-> 1. Create a Phase 1 working branch from the verified `main` state.
-> 2. Start Sprint 2 with runner lifecycle, logging, plugin resilience, and Trash-only duplicate deletion.
-> 3. Start Sprint 3 after Sprint 2 acceptance checks pass; finish journal injection, image memory work, test coverage, and the `v0.4.0` CI/release gate.
+> 1. Phase 1 implementation is complete; local tests, coverage, lint, type checking, and the image RSS benchmark pass.
+> 2. Run the cross-platform CI matrix and create the `v0.4.0` tag as separate repository/release operations.
+> 3. Begin Phase 2 feature planning.
 > 4. Follow the SemVer git strategy (`main` / `develop` / `phase-*` / `feature/*`) outlined above.

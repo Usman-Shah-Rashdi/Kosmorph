@@ -1,14 +1,16 @@
-"""Two-pass SHA-256 duplicate detection & cleanup for Kosmorph."""
+"""Two-pass SHA-256 duplicate detection & Trash-safe cleanup for Kosmorph."""
 
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections import defaultdict
 from pathlib import Path
 
 from kosmorph.core.contracts import TaskContext, TaskResult
 from kosmorph.core.registry import register_action
 
+logger = logging.getLogger(__name__)
 _CHUNK = 65_536
 
 
@@ -19,7 +21,8 @@ def _sha256(path: Path) -> str:
             while chunk := f.read(_CHUNK):
                 h.update(chunk)
         return h.hexdigest()
-    except OSError:
+    except OSError as exc:
+        logger.warning("Could not hash %s: %s", path, exc)
         return ""
 
 
@@ -31,6 +34,13 @@ def _pick_keep(files: list[Path], strategy: str) -> Path:
     if strategy == "keep-largest":
         return max(files, key=lambda p: p.stat().st_size if p.exists() else 0)
     return files[0]
+
+
+def _move_to_trash(path: Path) -> None:
+    """Send a file to the OS Trash; never permanently unlink."""
+    from send2trash import send2trash
+
+    send2trash(str(path))
 
 
 @register_action(
@@ -55,7 +65,8 @@ def find_duplicates(
         if item.is_file() and not item.is_symlink():
             try:
                 by_size[item.stat().st_size].append(item)
-            except OSError:
+            except OSError as exc:
+                logger.debug("Could not stat %s: %s", item, exc)
                 continue
 
     candidates = [group for group in by_size.values() if len(group) > 1]
@@ -83,14 +94,15 @@ def find_duplicates(
     if delete_duplicates and not ctx.dry_run:
         for p in to_remove:
             try:
-                p.unlink()
+                _move_to_trash(p)
                 deleted_count += 1
-            except OSError as exc:
+            except Exception as exc:  # noqa: BLE001 - send2trash raises OS-specific Trash errors per file
+                logger.warning("Failed to move duplicate %s to Trash: %s", p, exc)
                 errors.append(f"{p.name}: {exc}")
 
     dup_count = len(to_remove)
     msg = (
-        f"Deleted {deleted_count} of {dup_count} duplicate file(s)."
+        f"Moved {deleted_count} of {dup_count} duplicate file(s) to Trash."
         if (delete_duplicates and not ctx.dry_run)
         else f"Found {dup_count} duplicate file(s) across {len(duplicates)} group(s)."
     )

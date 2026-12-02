@@ -15,7 +15,7 @@ from kosmorph.modules.organizer.ignore import IgnoreRules
 
 def test_package_brand_identity():
     assert __app_name__ == "Kosmorph"
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.4.0"
 
 
 def test_registry_has_core_actions():

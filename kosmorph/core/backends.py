@@ -1,8 +1,11 @@
+import logging
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +40,8 @@ def _probe_version(exe: str, version_args: list[str]) -> str | None:
         return None
     try:
         proc = subprocess.run([exe, *version_args], check=False, capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("Version probe failed for %s: %s", exe, exc)
         return None
     lines = (proc.stdout or proc.stderr).splitlines()
     return lines[0].strip() if lines else None
@@ -51,5 +55,6 @@ def _probe_ms_office() -> BackendStatus:
         with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Word.Application\CurVer") as key:
             ver, _ = winreg.QueryValueEx(key, "")
             return BackendStatus(name="ms_office", available=True, version=str(ver))
-    except OSError:
+    except OSError as exc:
+        logger.debug("MS Office registry probe unavailable: %s", exc)
         return BackendStatus(name="ms_office", available=False)

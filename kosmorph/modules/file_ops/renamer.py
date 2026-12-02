@@ -3,7 +3,7 @@ from pathlib import Path
 
 from kosmorph.core.contracts import MoveOperation, TaskContext, TaskResult
 from kosmorph.core.registry import register_action
-from kosmorph.core.safety import UndoJournal, resolve_destination
+from kosmorph.core.safety import resolve_destination
 
 
 @register_action(
@@ -43,7 +43,7 @@ def batch_rename(
 
     op_id = None
     if completed:
-        op_id = UndoJournal().record("files.batch_rename", completed)
+        op_id = ctx.get_journal().record("files.batch_rename", completed)
 
     return TaskResult(
         success=True,

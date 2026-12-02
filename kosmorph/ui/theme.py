@@ -1,8 +1,11 @@
+import logging
 import os
 import subprocess
 import sys
 import tkinter as tk
 from tkinter import ttk
+
+logger = logging.getLogger(__name__)
 
 
 def detect_system_dark_mode() -> bool:
@@ -14,7 +17,8 @@ def detect_system_dark_mode() -> bool:
                 r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             ) as key:
                 return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
-        except (OSError, ImportError):
+        except (OSError, ImportError) as exc:
+            logger.debug("Windows theme detection unavailable: %s", exc)
             return False
     if sys.platform == "darwin":
         try:
@@ -23,7 +27,8 @@ def detect_system_dark_mode() -> bool:
                 capture_output=True, text=True, check=False,
             )
             return res.stdout.strip().lower() == "dark"
-        except OSError:
+        except OSError as exc:
+            logger.debug("macOS theme detection unavailable: %s", exc)
             return False
     gtk_theme = os.environ.get("GTK_THEME", "").lower()
     if "dark" in gtk_theme or os.environ.get("COLORFGBG", "").endswith(";0"):
@@ -34,7 +39,8 @@ def detect_system_dark_mode() -> bool:
             capture_output=True, text=True, check=False,
         )
         return "prefer-dark" in res.stdout.lower()
-    except OSError:
+    except OSError as exc:
+        logger.debug("Linux theme detection unavailable: %s", exc)
         return False
 
 
