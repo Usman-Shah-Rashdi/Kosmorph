@@ -77,6 +77,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser("search", parents=[common], help="Search available actions")
     p_search.add_argument("query", help="Keyword to search")
 
+    p_action = sub.add_parser("action", parents=[common], help="Run any registered action by ID")
+    p_action.add_argument("action_id", help="Registered action ID from `kosmorph list`")
+    p_action.add_argument(
+        "--params",
+        default="{}",
+        metavar="JSON",
+        help="Action keyword arguments as a JSON object",
+    )
+    p_action.add_argument("--dry-run", action="store_true", help="Preview the action when supported")
+    p_action.add_argument(
+        "--conflict",
+        choices=[policy.value for policy in ConflictPolicy],
+        default=ConflictPolicy.RENAME.value,
+        help="How to handle output-name conflicts",
+    )
+
     sub.add_parser("diagnostics", parents=[common], help="Inspect detected external backends")
 
     p_org = sub.add_parser("organize", parents=[common], help="Organize files in a directory")
@@ -125,6 +141,26 @@ def _run_action(action_id: str, **kwargs) -> TaskResult:
         return runner.run_sync(action_id, **kwargs)
 
 
+def _task_result_json(result: TaskResult) -> str:
+    payload = {
+        "success": result.success,
+        "message": result.message,
+        "outputs": [str(path) for path in result.outputs],
+        "operations": [
+            {
+                "source": str(operation.source),
+                "destination": str(operation.destination),
+                "reason": operation.reason,
+                "category": operation.category,
+            }
+            for operation in result.operations
+        ],
+        "errors": result.errors,
+        "metadata": result.metadata,
+    }
+    return json.dumps(payload, indent=2, default=str)
+
+
 def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -136,7 +172,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         launch_gui()
         return 0
 
-    if args.command != "_watch-daemon":
+    if args.command not in {"_watch-daemon", "action"}:
         print_banner()
 
     if args.command == "list":
@@ -157,6 +193,33 @@ def run_cli(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(statuses, indent=2))
         return 0
+
+    if args.command == "action":
+        try:
+            spec = registry.get(args.action_id)
+        except KeyError:
+            parser.error(f"Unknown action ID: {args.action_id}")
+
+        try:
+            kwargs = json.loads(args.params)
+        except json.JSONDecodeError as exc:
+            parser.error(f"--params is not valid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})")
+        if not isinstance(kwargs, dict):
+            parser.error("--params must be a JSON object")
+        reserved = {"ctx", "conflict_policy", "dry_run", "on_progress", "undo_journal"}.intersection(kwargs)
+        if reserved:
+            parser.error(f"Runner-managed arguments cannot be set in --params: {', '.join(sorted(reserved))}")
+        if args.dry_run and not spec.supports_dry_run:
+            parser.error(f"Action '{args.action_id}' does not support --dry-run")
+
+        result = _run_action(
+            args.action_id,
+            conflict_policy=ConflictPolicy(args.conflict),
+            dry_run=args.dry_run,
+            **kwargs,
+        )
+        print(_task_result_json(result))
+        return 0 if result.success else 1
 
     if args.command == "organize":
         res = _run_action(

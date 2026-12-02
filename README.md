@@ -279,6 +279,7 @@ After installation, use the `kosmorph` command directly.
 | `kosmorph gui` | Launch the desktop GUI |
 | `kosmorph list` | List registered actions |
 | `kosmorph search pdf` | Search actions by keyword |
+| `kosmorph action <action-id> --params '{"key":"value"}'` | Run any registered action with JSON keyword arguments; outputs a JSON result |
 | `kosmorph diagnostics` | Check optional external backends |
 | `kosmorph -v <command>` | Add debug-level diagnostics on `stderr` (`stdout` stays clean) |
 | `kosmorph organize ./Downloads --dry-run` | Preview an organization operation |

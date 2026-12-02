@@ -8,7 +8,9 @@ import pytest
 import kosmorph.__main__ as entrypoint
 import kosmorph.modules  # noqa: F401
 from kosmorph.cli.commands import build_parser, run_cli
+from kosmorph.core.contracts import MoveOperation, TaskResult
 from kosmorph.core.logging import TkQueueLogHandler, default_log_file, setup_logging
+from kosmorph.core.registry import registry
 
 
 def test_setup_logging_idempotent_and_queue_handler(tmp_path, capsys):
@@ -47,6 +49,94 @@ def test_cli_verbose_flag_both_positions():
     assert args_before.verbose is True
     assert args_after.verbose is True
     assert args_default.verbose is False
+
+
+def test_cli_runs_registered_action_with_json_parameters(capsys):
+    action_id = "test.cli.generic_action"
+
+    def handler(ctx, paths, label):
+        return TaskResult(
+            success=True,
+            message="Action completed",
+            outputs=[paths[0]],
+            operations=[MoveOperation(paths[0], paths[1], reason=label)],
+            metadata={"dry_run": ctx.dry_run, "conflict_policy": ctx.conflict_policy.value},
+        )
+
+    registry.register(
+        id=action_id,
+        name="Generic CLI test",
+        category="test",
+        supports_dry_run=True,
+    )(handler)
+    try:
+        assert run_cli(
+            [
+                "action",
+                action_id,
+                "--params",
+                '{"paths":["input.txt","output.txt"],"label":"test"}',
+                "--dry-run",
+                "--conflict",
+                "skip",
+            ]
+        ) == 0
+
+        result = json.loads(capsys.readouterr().out)
+        assert result["success"] is True
+        assert result["outputs"] == ["input.txt"]
+        assert result["operations"][0] == {
+            "source": "input.txt",
+            "destination": "output.txt",
+            "reason": "test",
+            "category": "",
+        }
+        assert result["metadata"] == {"dry_run": True, "conflict_policy": "skip"}
+    finally:
+        registry.unregister(action_id)
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ("not-json", "--params is not valid JSON"),
+        ("[]", "--params must be a JSON object"),
+        ('{"dry_run":true}', "Runner-managed arguments cannot be set in --params"),
+    ],
+)
+def test_cli_rejects_invalid_action_parameters(params, message, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        run_cli(["action", "organizer.sort", "--params", params])
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert message in captured.err
+
+
+def test_cli_rejects_unknown_action(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        run_cli(["action", "missing.action"])
+
+    assert exc_info.value.code == 2
+    assert "Unknown action ID: missing.action" in capsys.readouterr().err
+
+
+def test_cli_rejects_dry_run_for_unsupported_action(capsys):
+    action_id = "test.cli.no_dry_run"
+
+    def handler(ctx):
+        return TaskResult(success=True, message=f"Action completed (dry-run: {ctx.dry_run})")
+
+    registry.register(id=action_id, name="No dry run", category="test")(handler)
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            run_cli(["action", action_id, "--dry-run"])
+
+        assert exc_info.value.code == 2
+        assert "does not support --dry-run" in capsys.readouterr().err
+    finally:
+        registry.unregister(action_id)
 
 
 def test_cli_commands_and_stdout_stderr_separation(tmp_path, capsys, monkeypatch):
