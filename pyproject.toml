@@ -5,16 +5,23 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kosmorph"
 version = "0.4.0"
-description = "Cross-platform, zero-bloat file conversion, smart folder organization, and document utility suite."
+description = "Cross-platform file management and document utility suite: smart folder organization, conversion, PDF/image/CSV tools, GUI and CLI."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
     { name = "Usman Shah Rashdi" }
 ]
-keywords = ["file-converter", "folder-organizer", "pdf", "automation", "cli", "gui", "utility"]
+keywords = [
+    "file-manager", "file-organizer", "file-converter", "folder-organizer",
+    "document-converter", "pdf", "pdf-tools", "image-tools", "csv",
+    "tkinter", "cli", "gui", "automation", "watch-folder", "undo", "utility",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: X11 Applications",
+    "Environment :: Win32 (MS Windows)",
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
@@ -23,6 +30,10 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Topic :: Desktop Environment :: File Managers",
+    "Topic :: Utilities",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+    "Topic :: Office/Business",
 ]
 dependencies = [
     "Pillow>=10.0.0",
@@ -31,6 +42,12 @@ dependencies = [
     "Markdown>=3.5",
     "send2trash>=1.8.3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Usman-Shah-Rashdi/Kosmorph"
+Repository = "https://github.com/Usman-Shah-Rashdi/Kosmorph"
+Issues = "https://github.com/Usman-Shah-Rashdi/Kosmorph/issues"
+Changelog = "https://github.com/Usman-Shah-Rashdi/Kosmorph/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 docx = ["pdf2docx>=0.5.8"]
