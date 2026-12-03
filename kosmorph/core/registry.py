@@ -36,6 +36,8 @@ class ActionRegistry:
         required_backends: list[str] | None = None,
     ) -> Callable[[Callable[..., TaskResult]], Callable[..., TaskResult]]:
         def decorator(func: Callable[..., TaskResult]) -> Callable[..., TaskResult]:
+            if id in self._actions:
+                raise ValueError(f"Action ID '{id}' is already registered.")
             self._actions[id] = ActionSpec(
                 id=id,
                 name=name,
@@ -58,6 +60,12 @@ class ActionRegistry:
 
     def all_actions(self) -> list[ActionSpec]:
         return list(self._actions.values())
+
+    def action_ids(self) -> set[str]:
+        return set(self._actions.keys())
+
+    def unregister(self, action_id: str) -> bool:
+        return self._actions.pop(action_id, None) is not None
 
     def matching_actions(self, extensions: set[str]) -> list[ActionSpec]:
         normalized = {ext.lower() for ext in extensions}

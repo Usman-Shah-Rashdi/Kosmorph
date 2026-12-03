@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
 from kosmorph.core.contracts import TaskContext, TaskResult
 from kosmorph.core.registry import register_action
+
+logger = logging.getLogger(__name__)
 
 
 def _is_recursively_empty(path: Path) -> bool:
@@ -16,7 +19,8 @@ def _is_recursively_empty(path: Path) -> bool:
                 return False
             dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
         return True
-    except PermissionError:
+    except PermissionError as exc:
+        logger.debug("Permission denied inspecting %s: %s", path, exc)
         return False
 
 
@@ -24,7 +28,8 @@ def scan_empty_dirs(base: Path, recursive: bool = True) -> list[Path]:
     found: list[Path] = []
     try:
         children = list(base.iterdir())
-    except PermissionError:
+    except PermissionError as exc:
+        logger.debug("Permission denied listing %s: %s", base, exc)
         return found
 
     for child in children:
@@ -70,11 +75,12 @@ def clean_empty_dirs(ctx: TaskContext, target_dir: str | Path, recursive: bool =
                 if not files:
                     try:
                         os.rmdir(root)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        logger.debug("Could not remove subdirectory %s: %s", root, exc)
             if not folder.exists():
                 removed.append(folder)
         except OSError as exc:
+            logger.warning("Failed to remove empty directory %s: %s", folder, exc)
             errors.append(f"{folder}: {exc}")
 
     return TaskResult(

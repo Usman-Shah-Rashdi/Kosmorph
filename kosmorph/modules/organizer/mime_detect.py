@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import mimetypes
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 try:
     import magic as _magic  # type: ignore[import]
@@ -74,7 +77,8 @@ def _libmagic_mime(path: Path) -> str | None:
     """Best effort: libmagic raises a wide, undocumented set of errors on odd files."""
     try:
         return _magic.from_file(str(path), mime=True)
-    except Exception:  # noqa: BLE001 - libmagic is optional and entirely best effort
+    except Exception as exc:  # noqa: BLE001 - libmagic is optional and entirely best effort
+        logger.debug("libmagic detection failed for %s: %s", path, exc)
         return None
 
 
@@ -100,6 +104,6 @@ def category_from_mime(path: Path) -> str | None:
         for sig, cat in _MAGIC_HEADERS:
             if header.startswith(sig):
                 return cat
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("Failed to read magic header from %s: %s", path, exc)
     return None

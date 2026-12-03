@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Version-0.3.0-blue" alt="Version 0.3.0">
+  <img src="https://img.shields.io/badge/Version-0.4.0-blue" alt="Version 0.4.0">
   <img src="https://img.shields.io/badge/Status-Beta-orange" alt="Beta">
   <img src="https://img.shields.io/badge/Platform-Cross--platform-lightgrey" alt="Cross-platform">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
@@ -133,7 +133,7 @@ This separation keeps user interaction, task orchestration, and feature-specific
 | PDF Processing | PyMuPDF |
 | Image Processing | Pillow |
 | Configuration | JSON preferences and TOML organizer rules |
-| Core Dependencies | Pillow, PyMuPDF, PyYAML, Markdown |
+| Core Dependencies | Pillow, PyMuPDF, PyYAML, Markdown, `send2trash` |
 | Optional Python Packages | `pdf2docx`, `openpyxl`, `watchdog`, `python-magic` |
 | Testing | Pytest |
 | Packaging | Setuptools |
@@ -157,6 +157,7 @@ Kosmorph/
 │   │
 │   ├── core/                    # Shared application infrastructure
 │   │   ├── paths.py             # Platform-aware app config, data, and plugin directories
+│   │   ├── logging.py           # Structured stderr/file logging and GUI queue handler
 │   │   ├── contracts.py         # TaskContext, TaskResult, MoveOperation, ConflictPolicy
 │   │   ├── registry.py          # Action registration, discovery, and search
 │   │   ├── runner.py            # Background execution, cancellation, and job history
@@ -177,6 +178,8 @@ Kosmorph/
 │   └── ui/                      # Tkinter desktop application
 │
 ├── packaging/                   # Linux packaging files
+├── scripts/                     # Maintainer and diagnostic scripts
+│   └── benchmark_image_memory.py # Reproducible large-image RSS benchmark
 ├── tests/                       # Automated test suite
 ├── .gitattributes
 ├── .gitignore
@@ -276,7 +279,9 @@ After installation, use the `kosmorph` command directly.
 | `kosmorph gui` | Launch the desktop GUI |
 | `kosmorph list` | List registered actions |
 | `kosmorph search pdf` | Search actions by keyword |
+| `kosmorph action <action-id> --params '{"key":"value"}'` | Run any registered action with JSON keyword arguments; outputs a JSON result |
 | `kosmorph diagnostics` | Check optional external backends |
+| `kosmorph -v <command>` | Add debug-level diagnostics on `stderr` (`stdout` stays clean) |
 | `kosmorph organize ./Downloads --dry-run` | Preview an organization operation |
 | `kosmorph organize ./Downloads --strategy extension --smart --dry-run` | Preview smart, extension-based organization |
 | `kosmorph organize ./Downloads --recursive --depth 2` | Organize files recursively to the specified depth |
@@ -294,6 +299,32 @@ After installation, use the `kosmorph` command directly.
 ## Configuration and External Dependencies
 
 Kosmorph stores application preferences through its configuration system and supports TOML rules for file organization. Organizer rules can be customized to adjust how files are classified and sorted.
+
+### Preferences
+
+Preferences are stored as JSON in the platform config directory (override the base location with `$KOSMORPH_HOME`):
+
+- **Linux / macOS:** `~/.config/kosmorph/config.json` (or `$XDG_CONFIG_HOME/kosmorph/config.json`)
+- **Windows:** `%LOCALAPPDATA%\kosmorph\config.json`
+
+Recognised keys:
+
+| Key | Type | Description |
+|---|---|---|
+| `theme` | `"system"` \| `"dark"` \| `"light"` | GUI colour theme |
+| `conflict_policy` | `"rename"` \| `"overwrite"` \| `"skip"` | Default destination-collision behaviour |
+| `max_workers` | positive integer or `null` | Background worker threads; invalid values fall back to `min(4, cpu_count)` |
+| `preferred_office_backend` | `"auto"` \| `"libreoffice"` \| `"msoffice"` | Office conversion backend preference |
+| `recent_directories` | list of strings | Recently used folders in the GUI |
+
+### Logging
+
+Logging is configured only at application entry points, never as an import side effect:
+
+- Diagnostics go to `stderr`, so `stdout` stays reserved for command output and machine-readable results.
+- `-v` / `--verbose` raises the level to `DEBUG`.
+- A file handler is opt-in through the API (`setup_logging(log_file=True)`), writing to `<app data>/logs/kosmorph.log`.
+- The GUI forwards log records into its activity panel through a thread-safe queue, so worker threads never touch Tk widgets directly.
 
 Some operations can use external applications installed on the host system. Availability depends on the operating system, installed software, and the operation being performed.
 
@@ -320,6 +351,7 @@ Kosmorph includes shared safeguards for file operations and background tasks:
 - **Atomic writes:** Reduce the risk of leaving partially written output files.
 - **Collision policies:** Apply configured behavior when destination files already exist.
 - **Undo journal:** Track operations with unique IDs so a specific recorded operation can be selected for undo.
+- **Trash-safe duplicate cleanup:** Route confirmed duplicate deletions to the OS Trash via `send2trash` (never permanently unlinking on Trash failure).
 - **Operation history:** Review previously recorded operations.
 - **Background execution:** Run supported tasks outside the main UI thread.
 - **Cancellation support:** Cancel supported background tasks.
@@ -347,22 +379,35 @@ The project uses **Pytest** for its automated test suite. Install the developmen
 pytest
 ```
 
-For verbose test output:
+Run the suite with the same package coverage threshold used by CI:
 
 ```bash
-pytest -v
+python -m pytest -v --tb=short --cov=kosmorph --cov-report=term-missing --cov-fail-under=70
 ```
+
+For a reproducible large-image memory check on Linux with GNU `time`:
+
+```bash
+/usr/bin/time -v python scripts/benchmark_image_memory.py
+```
+
+The script creates and optimizes a 6000×4000 RGB image, then verifies its output and metadata. The measured peak RSS on Linux with Python 3.14.10 was 121,524 KB; results vary by platform and Python/Pillow build.
 
 ---
 
 ## Build and Packaging
 
-The repository includes packaging configuration and GitHub Actions workflows for supported distribution targets. The existing build workflow targets include:
+The release workflow currently produces standard Python distributions, which are attached to GitHub Releases:
 
-- Debian packages (`.deb`)
-- RPM packages (`.rpm`)
-- Arch Linux packaging
-- Windows builds
+```bash
+python -m build
+```
+
+- **Source distribution** and **wheel** — published for every tagged release
+- **Arch Linux** — a `PKGBUILD` is provided in [`packaging/arch/`](packaging/arch/)
+- **Linux desktop entry** — [`packaging/linux/kosmorph.desktop`](packaging/linux/kosmorph.desktop)
+
+Native `.deb` / `.rpm` / Windows installer builds are planned for the release-engineering phase and are not yet produced by CI.
 
 See the [`packaging/`](packaging/) directory and [`.github/workflows/`](.github/workflows/) for the repository's packaging and automation files.
 

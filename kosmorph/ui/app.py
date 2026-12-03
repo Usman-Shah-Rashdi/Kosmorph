@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import queue
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -11,6 +13,7 @@ from kosmorph import __version__
 from kosmorph.core.backends import detect_backends
 from kosmorph.core.config import ConfigManager
 from kosmorph.core.contracts import ConflictPolicy, TaskResult
+from kosmorph.core.logging import TkQueueLogHandler, setup_logging
 from kosmorph.core.paths import app_config_dir, app_data_dir, plugins_dir
 from kosmorph.core.registry import ActionSpec, registry
 from kosmorph.core.runner import JobHandle, TaskRunner
@@ -26,10 +29,15 @@ class KosmorphApp:
         self.root.minsize(860, 600)
 
         self.config = ConfigManager()
-        self.runner = TaskRunner(max_workers=2)
+        self.runner = TaskRunner(config=self.config)
         self.active_job: JobHandle | None = None
         self.selected_files: list[Path] = []
         self.selected_action: ActionSpec | None = None
+
+        self._log_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._log_handler = TkQueueLogHandler(self._log_queue)
+        self._log_after_id: str | None = None
+        logging.getLogger("kosmorph").addHandler(self._log_handler)
 
         saved_theme = self.config.get("theme", "system")
         self.dark_mode = detect_system_dark_mode() if saved_theme == "system" else (saved_theme == "dark")
@@ -39,6 +47,7 @@ class KosmorphApp:
         self._refresh_theme()
         self._select_view("organizer")
         self._populate_diagnostics()
+        self._schedule_log_drain()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -176,9 +185,24 @@ class KosmorphApp:
         self.config.set("theme", "dark" if self.dark_mode else "light")
         self._refresh_theme()
 
-    def log(self, msg: str) -> None:
+    def _append_log_line(self, msg: str) -> None:
         self.log_text.insert(tk.END, f"{msg}\n")
         self.log_text.see(tk.END)
+
+    def _schedule_log_drain(self) -> None:
+        self._log_after_id = self.root.after(100, self._drain_log_queue)
+
+    def _drain_log_queue(self) -> None:
+        while True:
+            try:
+                line = self._log_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._append_log_line(line)
+        self._schedule_log_drain()
+
+    def log(self, msg: str) -> None:
+        self._append_log_line(msg)
         self.status_var.set(msg)
 
     # ── View 1: Smart Organizer ────────────────────────────────────────────────
@@ -465,7 +489,7 @@ class KosmorphApp:
         if not folder or not Path(folder).is_dir():
             messagebox.showerror("Invalid Directory", "Select a valid directory first.")
             return
-        if delete and not messagebox.askyesno("Confirm Deletion", "Permanently delete duplicate files? This cannot be undone."):
+        if delete and not messagebox.askyesno("Confirm Trash", "Move duplicate files to the system Trash?"):
             return
         self._submit_job(
             "files.find_duplicates",
@@ -654,11 +678,22 @@ class KosmorphApp:
             self.log("Cancellation requested...")
 
     def _on_close(self) -> None:
-        self.runner.shutdown()
+        if self._log_after_id is not None:
+            try:
+                self.root.after_cancel(self._log_after_id)
+            except tk.TclError:
+                pass
+            self._log_after_id = None
+        logging.getLogger("kosmorph").removeHandler(self._log_handler)
+        self._log_handler.close()
+        self.runner.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
 
 
 def launch_gui() -> None:
+    pkg_logger = logging.getLogger("kosmorph")
+    if pkg_logger.level == logging.NOTSET or pkg_logger.level > logging.INFO:
+        setup_logging(level="INFO")
     root = tk.Tk()
     KosmorphApp(root)
     root.mainloop()

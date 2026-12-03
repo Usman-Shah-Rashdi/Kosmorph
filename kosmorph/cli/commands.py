@@ -1,16 +1,20 @@
 import argparse
 import contextlib
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 
 from kosmorph import __version__
 from kosmorph.core.backends import detect_backends
-from kosmorph.core.contracts import ConflictPolicy
+from kosmorph.core.contracts import ConflictPolicy, TaskResult
+from kosmorph.core.logging import setup_logging
 from kosmorph.core.registry import registry
 from kosmorph.core.runner import TaskRunner
 from kosmorph.core.safety import UndoJournal
+
+logger = logging.getLogger(__name__)
 
 BANNER = r"""
 █▄▀ █▀█ █▀ █▀▄▀█ █▀█ █▀█ █▀█ █ █
@@ -45,18 +49,53 @@ def print_banner(start_rgb: tuple[int, int, int] = (0, 245, 212), end_rgb: tuple
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="kosmorph", description="Kosmorph File & Document Utility Suite")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Enable verbose diagnostic logging on stderr",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="kosmorph",
+        description="Kosmorph File & Document Utility Suite",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Enable verbose diagnostic logging on stderr",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("list", help="List all registered backend actions")
+    sub.add_parser("list", parents=[common], help="List all registered backend actions")
 
-    p_search = sub.add_parser("search", help="Search available actions")
+    p_search = sub.add_parser("search", parents=[common], help="Search available actions")
     p_search.add_argument("query", help="Keyword to search")
 
-    sub.add_parser("diagnostics", help="Inspect detected external backends")
+    p_action = sub.add_parser("action", parents=[common], help="Run any registered action by ID")
+    p_action.add_argument("action_id", help="Registered action ID from `kosmorph list`")
+    p_action.add_argument(
+        "--params",
+        default="{}",
+        metavar="JSON",
+        help="Action keyword arguments as a JSON object",
+    )
+    p_action.add_argument("--dry-run", action="store_true", help="Preview the action when supported")
+    p_action.add_argument(
+        "--conflict",
+        choices=[policy.value for policy in ConflictPolicy],
+        default=ConflictPolicy.RENAME.value,
+        help="How to handle output-name conflicts",
+    )
 
-    p_org = sub.add_parser("organize", help="Organize files in a directory")
+    sub.add_parser("diagnostics", parents=[common], help="Inspect detected external backends")
+
+    p_org = sub.add_parser("organize", parents=[common], help="Organize files in a directory")
     p_org.add_argument("directory", help="Target folder path")
     p_org.add_argument("--strategy", choices=["extension", "date", "size"], default="extension")
     p_org.add_argument("--recursive", action="store_true")
@@ -66,49 +105,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_org.add_argument("--no-ignore", action="store_true", help="Disable ignore rules")
     p_org.add_argument("--dry-run", action="store_true")
 
-    p_watch = sub.add_parser("watch", help="Start background auto-organizer watcher")
+    p_watch = sub.add_parser("watch", parents=[common], help="Start background auto-organizer watcher")
     p_watch.add_argument("directory", help="Directory to watch")
     p_watch.add_argument("--recursive", action="store_true")
     p_watch.add_argument("--dry-run", action="store_true")
 
-    p_unwatch = sub.add_parser("unwatch", help="Stop background watcher for a directory")
+    p_unwatch = sub.add_parser("unwatch", parents=[common], help="Stop background watcher for a directory")
     p_unwatch.add_argument("directory", help="Watched directory path")
 
-    sub.add_parser("watches", help="List active background watchers")
+    sub.add_parser("watches", parents=[common], help="List active background watchers")
 
-    p_wd = sub.add_parser("_watch-daemon", help=argparse.SUPPRESS)
+    p_wd = sub.add_parser("_watch-daemon", parents=[common], help=argparse.SUPPRESS)
     p_wd.add_argument("directory")
     p_wd.add_argument("--recursive", action="store_true")
     p_wd.add_argument("--dry-run", action="store_true")
 
-    sub.add_parser("history", help="Show past file operations")
+    sub.add_parser("history", parents=[common], help="Show past file operations")
 
-    p_undo = sub.add_parser("undo", help="Undo an operation (latest or by --id)")
+    p_undo = sub.add_parser("undo", parents=[common], help="Undo an operation (latest or by --id)")
     p_undo.add_argument("--id", default=None, help="Specific operation ID to revert")
     p_undo.add_argument("--dry-run", action="store_true")
 
-    p_conv = sub.add_parser("convert", help="Convert one or more files")
+    p_conv = sub.add_parser("convert", parents=[common], help="Convert one or more files")
     p_conv.add_argument("files", nargs="+", help="Input file path(s)")
     p_conv.add_argument("--to", required=True, help="Target extension (e.g., webp, csv, html, txt, pdf)")
     p_conv.add_argument("--conflict", choices=["rename", "overwrite", "skip"], default="rename")
 
-    sub.add_parser("gui", help="Launch the desktop graphical interface")
+    sub.add_parser("gui", parents=[common], help="Launch the desktop graphical interface")
     return parser
+
+
+def _run_action(action_id: str, **kwargs) -> TaskResult:
+    """Execute one action through a TaskRunner whose executor is always shut down."""
+    with TaskRunner() as runner:
+        return runner.run_sync(action_id, **kwargs)
+
+
+def _task_result_json(result: TaskResult) -> str:
+    payload = {
+        "success": result.success,
+        "message": result.message,
+        "outputs": [str(path) for path in result.outputs],
+        "operations": [
+            {
+                "source": str(operation.source),
+                "destination": str(operation.destination),
+                "reason": operation.reason,
+                "category": operation.category,
+            }
+            for operation in result.operations
+        ],
+        "errors": result.errors,
+        "metadata": result.metadata,
+    }
+    return json.dumps(payload, indent=2, default=str)
 
 
 def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    setup_logging(level="DEBUG" if getattr(args, "verbose", False) else "WARNING")
+    logger.debug("Parsed CLI command: %s", args.command)
 
     if args.command == "gui" or args.command is None:
         from kosmorph.ui.app import launch_gui
         launch_gui()
         return 0
 
-    if args.command != "_watch-daemon":
+    if args.command not in {"_watch-daemon", "action"}:
         print_banner()
-
-    runner = TaskRunner()
 
     if args.command == "list":
         for spec in registry.all_actions():
@@ -129,8 +194,35 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(json.dumps(statuses, indent=2))
         return 0
 
+    if args.command == "action":
+        try:
+            spec = registry.get(args.action_id)
+        except KeyError:
+            parser.error(f"Unknown action ID: {args.action_id}")
+
+        try:
+            kwargs = json.loads(args.params)
+        except json.JSONDecodeError as exc:
+            parser.error(f"--params is not valid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})")
+        if not isinstance(kwargs, dict):
+            parser.error("--params must be a JSON object")
+        reserved = {"ctx", "conflict_policy", "dry_run", "on_progress", "undo_journal"}.intersection(kwargs)
+        if reserved:
+            parser.error(f"Runner-managed arguments cannot be set in --params: {', '.join(sorted(reserved))}")
+        if args.dry_run and not spec.supports_dry_run:
+            parser.error(f"Action '{args.action_id}' does not support --dry-run")
+
+        result = _run_action(
+            args.action_id,
+            conflict_policy=ConflictPolicy(args.conflict),
+            dry_run=args.dry_run,
+            **kwargs,
+        )
+        print(_task_result_json(result))
+        return 0 if result.success else 1
+
     if args.command == "organize":
-        res = runner.run_sync(
+        res = _run_action(
             "organizer.sort",
             target_dir=Path(args.directory),
             recursive=args.recursive,
@@ -216,7 +308,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         else:
             action_id, kwargs = "convert.office_to_pdf", {"paths": paths}
 
-        res = runner.run_sync(action_id, conflict_policy=policy, **kwargs)
+        res = _run_action(action_id, conflict_policy=policy, **kwargs)
         print(res.message)
         for err in res.errors:
             print(f"  [ERROR] {err}")

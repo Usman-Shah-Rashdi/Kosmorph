@@ -25,6 +25,7 @@ from .ignore import IgnoreRules
 
 _SYSTEM = platform.system()
 _IS_WIN = _SYSTEM == "Windows"
+_mod_logger = logging.getLogger(__name__)
 
 
 def _watches_file() -> Path:
@@ -46,8 +47,9 @@ def _load_watches() -> dict:
     if watches_file.exists():
         try:
             return json.loads(watches_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
             # Unreadable or corrupt registry: treat it as empty rather than crashing the CLI.
+            _mod_logger.warning("Failed to load watch registry %s: %s", watches_file, exc)
             return {}
     return {}
 
@@ -75,7 +77,8 @@ def _is_alive(pid: int) -> bool:
             return False
         os.kill(pid, 0)
         return True
-    except (ProcessLookupError, PermissionError, OSError, AttributeError):
+    except (ProcessLookupError, PermissionError, OSError, AttributeError) as exc:
+        _mod_logger.debug("Process check failed for PID %s: %s", pid, exc)
         return False
 
 
@@ -202,12 +205,14 @@ def kill_watch(path: Path) -> tuple[bool, str]:
 def _file_stable(p: Path) -> bool:
     try:
         before = p.stat().st_size
-    except OSError:
+    except OSError as exc:
+        _mod_logger.debug("Could not stat %s before stability check: %s", p, exc)
         return False
     time.sleep(0.4)
     try:
         return p.stat().st_size == before
-    except OSError:
+    except OSError as exc:
+        _mod_logger.debug("Could not stat %s after stability check: %s", p, exc)
         return False
 
 
@@ -241,8 +246,14 @@ def run_watch(
     cat_folders = {v["folder"] for v in template.values()}
     ignore = IgnoreRules(base)
 
+    journal = UndoJournal()
+
     # Initial scan
-    init_res = organize_folder(TaskContext(dry_run=dry_run), target_dir=base, recursive=recursive)
+    init_res = organize_folder(
+        TaskContext(dry_run=dry_run, undo_journal=journal),
+        target_dir=base,
+        recursive=recursive,
+    )
     if init_res.operations:
         _increment_count(base, len(init_res.operations))
 
@@ -303,7 +314,7 @@ def run_watch(
                 try:
                     dest_dir.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(p), str(dest))
-                    UndoJournal().record(
+                    journal.record(
                         "organizer.watch",
                         [MoveOperation(source=p, destination=dest, category=cat_name)],
                         base_dir=base,
