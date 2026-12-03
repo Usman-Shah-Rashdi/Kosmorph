@@ -33,12 +33,12 @@ def _classify_file(
     if strategy == "size":
         size = file_path.stat().st_size
         if size < 100 * 1024:
-            return "Small", "Small (<100KB)"
+            return "Small", "Small (under 100KB)"
         if size < 10 * 1024 * 1024:
             return "Medium", "Medium (100KB-10MB)"
         if size < 100 * 1024 * 1024:
             return "Large", "Large (10MB-100MB)"
-        return "Huge", "Huge (>100MB)"
+        return "Huge", "Huge (over 100MB)"
 
     # Smart MIME override (catches spoofed extensions like photo.png.exe or extensionless files)
     if smart_mime:

@@ -24,7 +24,7 @@ def test_organizer_strategies_and_smart_mime(tmp_path):
     (size_dir / "mid.bin").write_bytes(b"x" * (120 * 1024))
     size_res = engine.organize_folder(TaskContext(), target_dir=size_dir, strategy="size")
     assert size_res.success
-    assert (size_dir / "Small (<100KB)" / "tiny.txt").exists()
+    assert (size_dir / "Small (under 100KB)" / "tiny.txt").exists()
     assert (size_dir / "Medium (100KB-10MB)" / "mid.bin").exists()
 
     # Smart MIME detects PNG magic bytes even with .bin extension
